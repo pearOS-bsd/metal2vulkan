@@ -182,7 +182,8 @@ pub(super) fn kept_fds_limit() -> u64 {
         };
         // SAFETY: `limit` is a valid `rlimit` to write.
         match unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } {
-            0 => limit.rlim_cur / FD_SHARE,
+            // rlim_t is signed on FreeBSD (pearOS change): a negative soft limit (RLIM_INFINITY is not one) counts as none
+            0 => u64::try_from(limit.rlim_cur).unwrap_or(0) / FD_SHARE,
             _ => 0,
         }
     })

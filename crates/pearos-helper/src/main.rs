@@ -9,9 +9,13 @@
 //! pear-metal-helper [SOCKET]      # default /var/run/pear-metal.sock
 //! ```
 
+use metal2vulkan::bind::SamplerDescriptor;
+use metal2vulkan::metal;
+use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource};
 use metal2vulkan_runtime::{
-    Buffer, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState, Device, Function,
-    HostMemory, Library, PipelineOptions, ResourceOptions, Size,
+    BlitOption, Buffer, ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState, Device, Function,
+    HostMemory, Library, LoadAction, Origin, PipelineOptions, Region, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
+    SamplerState, ScissorRect, Size, StoreAction, Texture, TextureDescriptor, Viewport,
 };
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -27,11 +31,27 @@ const RELEASE: u32 = 2;
 const BUFFER_NEW: u32 = 10;
 const LIBRARY_NEW: u32 = 20;
 const FUNCTION_NEW: u32 = 21;
+const TEXTURE_NEW: u32 = 11;
+const TEXTURE_REPLACE: u32 = 12;
+const TEXTURE_GET: u32 = 13;
 const COMPUTE_PSO_NEW: u32 = 30;
+const RENDER_PSO_NEW: u32 = 31;
+const SAMPLER_NEW: u32 = 32;
 const COMMIT: u32 = 40;
 const WAIT: u32 = 41;
 
 const C_COMPUTE_BEGIN: u16 = 1;
+const C_RENDER_BEGIN: u16 = 2;
+const C_SET_TEXTURE: u16 = 13;
+const C_SET_SAMPLER: u16 = 14;
+const C_SET_RENDER_PSO: u16 = 30;
+const C_SET_VIEWPORT: u16 = 31;
+const C_SET_SCISSOR: u16 = 32;
+const C_DRAW: u16 = 33;
+const C_DRAW_INDEXED: u16 = 34;
+const C_SET_CULL: u16 = 35;
+const C_COPY_BUF_TEX: u16 = 42;
+const C_COPY_TEX_BUF: u16 = 43;
 const C_BLIT_BEGIN: u16 = 3;
 const C_END: u16 = 4;
 const C_SET_COMPUTE_PSO: u16 = 10;
@@ -88,7 +108,13 @@ enum Obj {
     Library(Library),
     Function(Function),
     ComputePso(ComputePipelineState),
+    Texture(Texture),
+    Sampler(SamplerState),
+    RenderPso(RenderPipelineState),
 }
+
+/// a Metal enum value of the wire (u32) as the translator's type
+fn me<T: TryFrom<u32>>(v: u32, what: &str) -> Res<T> { T::try_from(v).map_err(|_| format!("{what} {v} not known")) }
 
 struct Session {
     objs: HashMap<u64, Obj>,
@@ -113,6 +139,8 @@ impl<'a> Rd<'a> {
     fn u16(&mut self) -> Res<u16> { Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap())) }
     fn u32(&mut self) -> Res<u32> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
     fn u64(&mut self) -> Res<u64> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
+    fn f32(&mut self) -> Res<f32> { Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
+    fn f64(&mut self) -> Res<f64> { Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
     fn cstr(&mut self) -> Res<String> {
         let rest = &self.b[self.p..];
         let n = rest.iter().position(|&c| c == 0).ok_or("a string without NUL")?;
@@ -128,11 +156,20 @@ impl<'a> Rd<'a> {
 }
 
 fn size3(r: &mut Rd) -> Res<Size> { Ok(Size::new(r.u64()?, r.u64()?, r.u64()?)) }
+/* MTLLoadAction 0 dontCare, 1 load, 2 clear; MTLStoreAction 0 dontCare, 1 store (the others: store) */
+fn load_action(v: u32) -> LoadAction { match v { 1 => LoadAction::Load, 2 => LoadAction::Clear, _ => LoadAction::DontCare } }
+fn store_action(v: u32) -> StoreAction { if v == 0 { StoreAction::DontCare } else { StoreAction::Store } }
 
 impl Session {
     fn id(&mut self) -> u64 {
         self.next += 1;
         self.next
+    }
+    fn texture(&self, h: u64) -> Res<&Texture> {
+        match self.objs.get(&h) { Some(Obj::Texture(t)) => Ok(t), _ => Err(format!("{h} is not a texture")) }
+    }
+    fn function(&self, h: u64) -> Res<&Function> {
+        match self.objs.get(&h) { Some(Obj::Function(f)) => Ok(f), _ => Err(format!("{h} is not a function")) }
     }
     fn buffer(&self, h: u64) -> Res<&Buffer> {
         match self.objs.get(&h) { Some(Obj::Buffer(b, _)) => Ok(b), _ => Err(format!("{h} is not a buffer")) }
@@ -173,6 +210,68 @@ impl Session {
                 out.extend(h.to_le_bytes());
                 out.extend(buf.gpu_address().0.to_le_bytes());
                 self.objs.insert(h, Obj::Buffer(buf, map));
+            }
+            TEXTURE_NEW => {		/* pmw_texture_desc */
+                let ty = r.u32()?; let fmt = r.u32()?; let usage = r.u32()?; let _storage = r.u32()?;
+                let (w, h, d, mips, samples, arr, opts) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+                let mut td = TextureDescriptor::texture_2d(me(fmt, "pixel format")?, w.max(1), h.max(1), false);
+                td.texture_type = me(ty, "texture type")?;
+                td.depth = d.max(1); td.mipmap_level_count = mips.max(1); td.sample_count = samples.max(1); td.array_length = arr.max(1);
+                td.usage = me(usage, "texture usage")?;
+                td.resource_options = ResourceOptions::from_raw(opts).map_err(|e| format!("{e:?}"))?;
+                let t = dev.new_texture(&td).map_err(|e| format!("new_texture: {e:?}"))?;
+                let hd = self.id();
+                out.extend(hd.to_le_bytes());
+                self.objs.insert(hd, Obj::Texture(t));
+            }
+            TEXTURE_REPLACE | TEXTURE_GET => {
+                let t = r.u64()?;
+                let (x, y, z, w, h, d) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+                let level = r.u32()? as u64; let slice = r.u32()? as u64; let bpr = r.u64()?; let bpi = r.u64()?;
+                let region = Region::new_3d(x, y, z, w, h, d.max(1));
+                let tex = self.texture(t)?;
+                if op == TEXTURE_REPLACE {
+                    tex.replace_region(region, level, slice, r.rest(), bpr, bpi).map_err(|e| format!("replace_region: {e:?}"))?;
+                } else {
+                    let mut bytes = vec![0u8; (if bpi > 0 { bpi * d.max(1) } else { bpr * h }) as usize];
+                    tex.get_bytes(&mut bytes, bpr, bpi, region, level, slice).map_err(|e| format!("get_bytes: {e:?}"))?;
+                    out = bytes;
+                }
+            }
+            SAMPLER_NEW => {		/* pmw_sampler_desc */
+                let mut sd = SamplerDescriptor::new();
+                sd.min_filter = me(r.u32()?, "filter")?; sd.mag_filter = me(r.u32()?, "filter")?; sd.mip_filter = me(r.u32()?, "mip filter")?;
+                sd.s_address_mode = me(r.u32()?, "address mode")?; sd.t_address_mode = me(r.u32()?, "address mode")?; sd.r_address_mode = me(r.u32()?, "address mode")?;
+                sd.border_color = me(r.u32()?, "border colour")?; sd.normalized_coordinates = r.u32()? != 0; sd.compare_function = me(r.u32()?, "compare function")?;
+                sd.max_anisotropy = r.u32()?.max(1); sd.lod_min_clamp = r.f32()?; sd.lod_max_clamp = r.f32()?;
+                let st = dev.new_sampler_state(&sd).map_err(|e| format!("new_sampler_state: {e:?}"))?;
+                let hd = self.id();
+                out.extend(hd.to_le_bytes());
+                self.objs.insert(hd, Obj::Sampler(st));
+            }
+            RENDER_PSO_NEW => {		/* pmw_render_desc */
+                let vf = r.u64()?; let ff = r.u64()?;
+                let samples = r.u32()?; let depth = r.u32()?; let stencil = r.u32()?; let _pad = r.u32()?;
+                let mut desc = RenderPipelineDescriptor::new(StageSource::Function(self.function(vf)?.function_descriptor()));
+                if ff != 0 { desc.fragment = Some(StageSource::Function(self.function(ff)?.function_descriptor())); }
+                for i in 0..8 {
+                    let fmt = r.u32()?; let blend = r.u32()?;
+                    let (sr, dr, ro, sa, da, ao, mask) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                    if fmt == 0 { continue; }
+                    let mut c = ColorAttachmentDescriptor::new(me(fmt, "pixel format")?);
+                    c.blending_enabled = blend != 0;
+                    c.source_rgb_blend_factor = me(sr, "blend factor")?; c.destination_rgb_blend_factor = me(dr, "blend factor")?; c.rgb_blend_operation = me(ro, "blend operation")?;
+                    c.source_alpha_blend_factor = me(sa, "blend factor")?; c.destination_alpha_blend_factor = me(da, "blend factor")?; c.alpha_blend_operation = me(ao, "blend operation")?;
+                    c.write_mask = me(mask, "write mask")?;
+                    desc.color_attachments[i] = Some(c);
+                }
+                if depth != 0 { desc.depth_format = Some(me(depth, "depth format")?); }
+                if stencil != 0 { desc.stencil_format = Some(me(stencil, "stencil format")?); }
+                desc.raster_sample_count = samples.max(1);
+                let pso = dev.new_render_pipeline_state(&desc, &PipelineOptions::default()).map_err(|e| format!("render pipeline: {e:?}"))?;
+                let hd = self.id();
+                out.extend(hd.to_le_bytes());
+                self.objs.insert(hd, Obj::RenderPso(pso));
             }
             LIBRARY_NEW => {
                 let lib = dev.new_library_with_data(r.rest()).map_err(|e| format!("new_library_with_data: {e:?}"))?;
@@ -228,6 +327,7 @@ impl Session {
         let mut r = Rd { b: list, p: 0 };
         let mut compute = None;
         let mut blit = None;
+        let mut render = None;
         let e = |x: metal2vulkan_runtime::Error| format!("{x:?}");
         while r.p < list.len() {
             let code = r.u16()?;
@@ -238,9 +338,83 @@ impl Session {
             match code {
                 C_COMPUTE_BEGIN => compute = Some(cb.compute_command_encoder().map_err(e)?),
                 C_BLIT_BEGIN => blit = Some(cb.blit_command_encoder().map_err(e)?),
+                C_RENDER_BEGIN => {		/* pmw_render_pass */
+                    let mut pass = RenderPassDescriptor::new();
+                    for i in 0..8 {
+                        let t = a.u64()?; let level = a.u64()?; let slice = a.u64()?; let load = a.u32()?; let store = a.u32()?;
+                        let c = [a.f64()?, a.f64()?, a.f64()?, a.f64()?];
+                        if t == 0 { continue; }
+                        let ca = &mut pass.color_attachments[i];
+                        ca.texture = Some(self.texture(t)?.clone()); ca.level = level; ca.slice = slice;
+                        ca.load_action = load_action(load); ca.store_action = store_action(store);
+                        ca.clear_color = ClearColor::new(c[0], c[1], c[2], c[3]);
+                    }
+                    let dt = a.u64()?; let dl = a.u32()?; let ds = a.u32()?; let dc = a.f64()?;
+                    if dt != 0 { let da = &mut pass.depth_attachment; da.texture = Some(self.texture(dt)?.clone()); da.load_action = load_action(dl); da.store_action = store_action(ds); da.clear_depth = dc; }
+                    let st = a.u64()?; let sl = a.u32()?; let ss = a.u32()?; let sc = a.u32()?;
+                    if st != 0 { let sa = &mut pass.stencil_attachment; sa.texture = Some(self.texture(st)?.clone()); sa.load_action = load_action(sl); sa.store_action = store_action(ss); sa.clear_stencil = sc; }
+                    render = Some(cb.render_command_encoder(&pass).map_err(e)?);
+                }
                 C_END => {
-                    if let Some(mut c) = compute.take() { c.end_encoding().map_err(e)?; }
-                    if let Some(mut b) = blit.take() { b.end_encoding().map_err(e)?; }
+                    if let Some(c) = compute.take() { c.end_encoding().map_err(e)?; }
+                    if let Some(b) = blit.take() { b.end_encoding().map_err(e)?; }
+                    if let Some(rr) = render.take() { rr.end_encoding().map_err(e)?; }
+                }
+                C_SET_RENDER_PSO => {
+                    let h = a.u64()?;
+                    let pso = match self.objs.get(&h) { Some(Obj::RenderPso(p)) => p, _ => return Err(format!("{h} is not a render pipeline")) };
+                    render.as_mut().ok_or("no render encoder")?.set_render_pipeline_state(pso).map_err(e)?;
+                }
+                C_SET_TEXTURE => {
+                    let stage = a.u32()?; let index = a.u32()?; let h = a.u64()?;
+                    let t = if h == 0 { None } else { Some(self.texture(h)?) };
+                    match stage {
+                        0 => { compute.as_mut().ok_or("no compute encoder")?.set_texture(t, index).map_err(e)?; }
+                        1 => { render.as_mut().ok_or("no render encoder")?.set_vertex_texture(t, index).map_err(e)?; }
+                        _ => { render.as_mut().ok_or("no render encoder")?.set_fragment_texture(t, index).map_err(e)?; }
+                    }
+                }
+                C_SET_SAMPLER => {
+                    let stage = a.u32()?; let index = a.u32()?; let h = a.u64()?;
+                    let smp = match self.objs.get(&h) { Some(Obj::Sampler(x)) => Some(x), _ if h == 0 => None, _ => return Err(format!("{h} is not a sampler")) };
+                    match stage {
+                        0 => { compute.as_mut().ok_or("no compute encoder")?.set_sampler_state(smp, index).map_err(e)?; }
+                        1 => { render.as_mut().ok_or("no render encoder")?.set_vertex_sampler_state(smp, index).map_err(e)?; }
+                        _ => { render.as_mut().ok_or("no render encoder")?.set_fragment_sampler_state(smp, index).map_err(e)?; }
+                    }
+                }
+                C_SET_VIEWPORT => {
+                    let v = Viewport { origin_x: a.f64()?, origin_y: a.f64()?, width: a.f64()?, height: a.f64()?, znear: a.f64()?, zfar: a.f64()? };
+                    render.as_mut().ok_or("no render encoder")?.set_viewport(v).map_err(e)?;
+                }
+                C_SET_SCISSOR => {
+                    let sr = ScissorRect { x: a.u64()?, y: a.u64()?, width: a.u64()?, height: a.u64()? };
+                    render.as_mut().ok_or("no render encoder")?.set_scissor_rect(sr).map_err(e)?;
+                }
+                C_SET_CULL => {
+                    let cull = a.u32()?; let wind = a.u32()?;
+                    let enc = render.as_mut().ok_or("no render encoder")?;
+                    enc.set_cull_mode(me(cull, "cull mode")?); enc.set_front_facing_winding(me(wind, "winding")?);
+                }
+                C_DRAW => {
+                    let prim = a.u32()?; let _pad = a.u32()?; let start = a.u64()?; let count = a.u64()?; let inst = a.u64()?; let base = a.u64()?;
+                    let pt: metal::PrimitiveType = me(prim, "primitive")?;
+                    render.as_mut().ok_or("no render encoder")?.draw_primitives(pt, start as u32, count as u32, inst.max(1) as u32, base as u32).map_err(e)?;
+                }
+                C_DRAW_INDEXED => {
+                    let prim = a.u32()?; let it = a.u32()?; let count = a.u64()?; let ib = a.u64()?; let off = a.u64()?; let inst = a.u64()?; let bv = a.u64()? as i64; let bi = a.u64()?;
+                    let pt: metal::PrimitiveType = me(prim, "primitive")?;
+                    render.as_mut().ok_or("no render encoder")?.draw_indexed_primitives(pt, count as u32, me(it, "index type")?, self.buffer(ib)?, off, inst.max(1) as u32, bv as i32, bi as u32).map_err(e)?;
+                }
+                C_COPY_BUF_TEX => {
+                    let b = a.u64()?; let off = a.u64()?; let bpr = a.u64()?; let bpi = a.u64()?; let sz = size3(&mut a)?;
+                    let t = a.u64()?; let slice = a.u64()?; let level = a.u64()?; let o = Origin::new(a.u64()?, a.u64()?, a.u64()?);
+                    blit.as_mut().ok_or("no blit encoder")?.copy_from_buffer_to_texture(self.buffer(b)?, off, bpr, bpi, sz, self.texture(t)?, slice, level, o, BlitOption::None).map_err(e)?;
+                }
+                C_COPY_TEX_BUF => {
+                    let t = a.u64()?; let slice = a.u64()?; let level = a.u64()?; let o = Origin::new(a.u64()?, a.u64()?, a.u64()?); let sz = size3(&mut a)?;
+                    let b = a.u64()?; let off = a.u64()?; let bpr = a.u64()?; let bpi = a.u64()?;
+                    blit.as_mut().ok_or("no blit encoder")?.copy_from_texture_to_buffer(self.texture(t)?, slice, level, o, sz, self.buffer(b)?, off, bpr, bpi, BlitOption::None).map_err(e)?;
                 }
                 C_SET_COMPUTE_PSO => {
                     let h = a.u64()?;
@@ -248,13 +422,21 @@ impl Session {
                     compute.as_mut().ok_or("no compute encoder")?.set_compute_pipeline_state(pso).map_err(e)?;
                 }
                 C_SET_BUFFER => {
-                    let _stage = a.u32()?; let index = a.u32()?; let h = a.u64()?; let off = a.u64()?;
+                    let stage = a.u32()?; let index = a.u32()?; let h = a.u64()?; let off = a.u64()?;
                     let b = if h == 0 { None } else { Some(self.buffer(h)?) };
-                    compute.as_mut().ok_or("no compute encoder")?.set_buffer(b, off, index).map_err(e)?;
+                    match stage {
+                        0 => { compute.as_mut().ok_or("no compute encoder")?.set_buffer(b, off, index).map_err(e)?; }
+                        1 => { render.as_mut().ok_or("no render encoder")?.set_vertex_buffer(b, off, index).map_err(e)?; }
+                        _ => { render.as_mut().ok_or("no render encoder")?.set_fragment_buffer(b, off, index).map_err(e)?; }
+                    }
                 }
                 C_SET_BYTES => {
-                    let _stage = a.u32()?; let index = a.u32()?;
-                    compute.as_mut().ok_or("no compute encoder")?.set_bytes(a.rest(), index).map_err(e)?;
+                    let stage = a.u32()?; let index = a.u32()?;
+                    match stage {
+                        0 => { compute.as_mut().ok_or("no compute encoder")?.set_bytes(a.rest(), index).map_err(e)?; }
+                        1 => { render.as_mut().ok_or("no render encoder")?.set_vertex_bytes(a.rest(), index).map_err(e)?; }
+                        _ => { render.as_mut().ok_or("no render encoder")?.set_fragment_bytes(a.rest(), index).map_err(e)?; }
+                    }
                 }
                 C_SET_TG_MEMORY => {
                     let index = a.u32()?; let len = a.u32()?;
