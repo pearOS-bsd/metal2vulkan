@@ -616,6 +616,7 @@ fn probe(files: &[String]) -> io::Result<()> {
             }
         }
         println!("LIB {file}: {} functions, {fok} made, kernels {kok}/{kern} pipelines", names.len());
+        if std::env::var_os("PROBE_NAMES").is_some() { for n in &names { println!("    fn {n}"); } }
         for e in errs.iter().take(3) { println!("    {e}"); }
     }
     Ok(())
