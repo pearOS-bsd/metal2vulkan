@@ -1,0 +1,17 @@
+# The Vulkan helper of pearOS: the Metal API of metal2vulkan-runtime behind a socket, for PearMetalDriver
+# (github.com/pearOS-bsd/Metal, BSD-2-Clause, which talks to it only through driver/pmw.h).  pearOS change, GPL-2.0-or-later (PEAROS.md).
+[package]
+name = "pearos-helper"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-or-later"
+publish = false
+
+[dependencies]
+metal2vulkan-runtime = { path = "../metal2vulkan-runtime" }
+libc.workspace = true
+
+[[bin]]
+name = "pearos-helper"
+path = "src/main.rs"

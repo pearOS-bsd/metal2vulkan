@@ -6,6 +6,7 @@ members = [
     "crates/metal2vulkan-devtools",
     "crates/metal2vulkan-runtime",
     "crates/metal2vulkan-validation",
+    "crates/pearos-helper",
 ]
 # A bare `cargo build`, `cargo test` or `cargo run` at the root acts on the translator alone, as it
 # did when the translator's package was this manifest; `--workspace` or `-p` selects the others.

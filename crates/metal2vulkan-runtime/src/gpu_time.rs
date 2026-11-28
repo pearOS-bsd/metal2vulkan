@@ -261,8 +261,11 @@ pub(crate) fn host_nanos() -> u64 {
 /// The host's clock.
 #[cfg(target_os = "macos")]
 const BASE: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "freebsd"))))]
 const BASE: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+/// FreeBSD has no CLOCK_MONOTONIC_RAW (pearOS change): its monotonic clock is the base.
+#[cfg(target_os = "freebsd")]
+const BASE: libc::clockid_t = libc::CLOCK_MONOTONIC;
 
 /// `clock` now, in nanoseconds.
 #[cfg(unix)]
@@ -285,6 +288,7 @@ fn read_clock(clock: libc::clockid_t) -> Option<u64> {
 fn domain_clock(domain: vk::TimeDomainKHR) -> Option<libc::clockid_t> {
     match domain {
         vk::TimeDomainKHR::CLOCK_MONOTONIC => Some(libc::CLOCK_MONOTONIC),
+        #[cfg(not(target_os = "freebsd"))]
         vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW => Some(libc::CLOCK_MONOTONIC_RAW),
         _ => None,
     }
