@@ -161,6 +161,24 @@ struct Session {
     queues: HashMap<u64, CommandQueue>,
     subs: HashMap<u64, CommandBuffer>,
     next: u64,
+    /// command buffers committed and maybe not done: as in Metal, a command buffer keeps the resources it uses until it completes, so an
+    /// object released meanwhile (and the shared memory or IOSurface mapping it holds) waits in `released` until every one of them is done
+    inflight: Vec<CommandBuffer>,
+    released: Vec<Obj>,
+}
+
+impl Session {
+    fn prune(&mut self) {
+        self.inflight.retain(|cb| !matches!(cb.status(), CommandBufferStatus::Completed | CommandBufferStatus::Error));
+        if self.inflight.is_empty() { self.released.clear(); }
+    }
+}
+
+impl Drop for Session {
+    /// the client went (it exited or was killed): the GPU may still read and write its memory; wait before the mappings go
+    fn drop(&mut self) {
+        for cb in &self.inflight { let _ = cb.wait_until_completed_for(Duration::from_secs(30)); }
+    }
 }
 
 struct Rd<'a> {
@@ -230,7 +248,8 @@ impl Session {
             }
             RELEASE => {
                 let h = r.u64()?;
-                self.objs.remove(&h);
+                self.prune();
+                if let Some(o) = self.objs.remove(&h) { if !self.inflight.is_empty() { self.released.push(o); } }
             }
             BUFFER_NEW => {
                 let len = r.u64()?;
@@ -367,6 +386,8 @@ impl Session {
                 let cb = self.queues[&qid].command_buffer().map_err(|e| format!("command_buffer: {e:?}"))?;
                 self.encode(&cb, r.rest())?;
                 cb.commit().map_err(|e| format!("commit: {e:?}"))?;
+                self.prune();
+                self.inflight.push(cb.clone());
                 let sid = self.id();
                 self.subs.insert(sid, cb);
                 out.extend(sid.to_le_bytes());
@@ -540,7 +561,7 @@ fn reply(w: &Mutex<UnixStream>, status: u32, seq: &[u8], ans: &[u8]) -> io::Resu
 }
 
 fn serve(mut s: UnixStream) -> io::Result<()> {
-    let mut sess = Session { objs: HashMap::new(), queues: HashMap::new(), subs: HashMap::new(), next: 0 };
+    let mut sess = Session { objs: HashMap::new(), queues: HashMap::new(), subs: HashMap::new(), next: 0, inflight: Vec::new(), released: Vec::new() };
     let w = Arc::new(Mutex::new(s.try_clone()?));
     loop {
         let mut h = [0u8; 16];
