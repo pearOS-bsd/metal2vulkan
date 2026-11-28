@@ -14,7 +14,7 @@ use metal2vulkan::metal;
 use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource};
 use metal2vulkan_runtime::{
     BlitOption, Buffer, ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState, Device, Function,
-    HostMemory, Library, LoadAction, Origin, PipelineOptions, Region, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
+    HostMemory, IoSurfacePlane, Library, LoadAction, Origin, PipelineOptions, Region, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
     SamplerState, ScissorRect, Size, StoreAction, Texture, TextureDescriptor, Viewport,
 };
 use std::collections::HashMap;
@@ -34,6 +34,7 @@ const FUNCTION_NEW: u32 = 21;
 const TEXTURE_NEW: u32 = 11;
 const TEXTURE_REPLACE: u32 = 12;
 const TEXTURE_GET: u32 = 13;
+const TEXTURE_IOSURFACE: u32 = 14;
 const COMPUTE_PSO_NEW: u32 = 30;
 const RENDER_PSO_NEW: u32 = 31;
 const SAMPLER_NEW: u32 = 32;
@@ -103,12 +104,51 @@ fn map_shm(name: &str, len: usize) -> Res<Mapping> {
     }
 }
 
+/// the memory of an IOSurface through darwinator's /dev/iosurface (its src/iosurface_dev.h: struct iosurf_open, IOSURF_IOC_OPEN):
+/// the mapping and the layout the kernel keeps for the surface
+#[repr(C)]
+#[derive(Default)]
+struct IosurfOpen { id: u32, fd: i32, width: u32, height: u32, bytes_per_row: u32, pixel_format: u32, bytes_per_element: u32, pad: u32, alloc_size: u64 }
+const IOSURF_IOC_OPEN: libc::c_ulong = 0xc028_5301;
+
+fn map_iosurface(id: u32) -> Res<(Mapping, IosurfOpen)> {
+    let mut io = IosurfOpen { id, ..Default::default() };
+    // SAFETY: plain libc calls on our own arguments; the descriptors are closed after the mapping.
+    unsafe {
+        let d = libc::open(c"/dev/iosurface".as_ptr(), libc::O_RDWR);
+        if d < 0 { return Err(format!("/dev/iosurface: {}", io::Error::last_os_error())); }
+        let rc = libc::ioctl(d, IOSURF_IOC_OPEN, &mut io as *mut IosurfOpen);
+        let err = io::Error::last_os_error();
+        libc::close(d);
+        if rc != 0 { return Err(format!("IOSurface {id}: {err}")); }
+        let len = (io.alloc_size as usize + 4095) & !4095;
+        let ptr = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, io.fd, 0);
+        libc::close(io.fd);
+        if ptr == libc::MAP_FAILED { return Err(format!("mmap IOSurface {id}: {}", io::Error::last_os_error())); }
+        Ok((Mapping { ptr, len }, io))
+    }
+}
+
+/// a pmw_texture_desc of the wire as the runtime's descriptor
+fn texture_desc(r: &mut Rd) -> Res<TextureDescriptor> {
+    let ty = r.u32()?; let fmt = r.u32()?; let usage = r.u32()?; let _storage = r.u32()?;
+    let (w, h, d, mips, samples, arr, opts) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+    let mut td = TextureDescriptor::texture_2d(me(fmt, "pixel format")?, w.max(1), h.max(1), false);
+    td.texture_type = me(ty, "texture type")?;
+    td.depth = d.max(1); td.mipmap_level_count = mips.max(1); td.sample_count = samples.max(1); td.array_length = arr.max(1);
+    td.usage = me(usage, "texture usage")?;
+    td.resource_options = ResourceOptions::from_raw(opts).map_err(|e| format!("{e:?}"))?;
+    Ok(td)
+}
+
 enum Obj {
     Buffer(Buffer, #[allow(dead_code)] Option<Mapping>),
     Library(Library),
     Function(Function),
     ComputePso(ComputePipelineState),
     Texture(Texture),
+    /// a texture over an IOSurface: the texture, then the buffer over the surface's memory, then the mapping (dropped in this order)
+    SurfaceTexture(Texture, #[allow(dead_code)] Buffer, #[allow(dead_code)] Mapping),
     Sampler(SamplerState),
     RenderPso(RenderPipelineState),
 }
@@ -166,7 +206,7 @@ impl Session {
         self.next
     }
     fn texture(&self, h: u64) -> Res<&Texture> {
-        match self.objs.get(&h) { Some(Obj::Texture(t)) => Ok(t), _ => Err(format!("{h} is not a texture")) }
+        match self.objs.get(&h) { Some(Obj::Texture(t)) | Some(Obj::SurfaceTexture(t, _, _)) => Ok(t), _ => Err(format!("{h} is not a texture")) }
     }
     fn function(&self, h: u64) -> Res<&Function> {
         match self.objs.get(&h) { Some(Obj::Function(f)) => Ok(f), _ => Err(format!("{h} is not a function")) }
@@ -211,14 +251,22 @@ impl Session {
                 out.extend(buf.gpu_address().0.to_le_bytes());
                 self.objs.insert(h, Obj::Buffer(buf, map));
             }
+            TEXTURE_IOSURFACE => {		/* pmw_texture_desc, pmw_iosurface_plane */
+                let td = texture_desc(&mut r)?;
+                let id = r.u32()?; let _plane = r.u32()?; let offset = r.u64()?; let bpr = r.u64()?; let planar = r.u32()? != 0; let _pad = r.u32()?;
+                let (m, io) = map_iosurface(id)?;
+                let ptr = NonNull::new(m.ptr.cast::<u8>()).ok_or("a null mapping")?;
+                // SAFETY: the mapping outlives the buffer and the texture (all three live in this Obj, dropped texture first).
+                let mem = unsafe { HostMemory::new(ptr).assume_writable() };
+                let buf = unsafe { dev.new_buffer_with_bytes_no_copy(mem, m.len as u64, ResourceOptions::default(), None) }.map_err(|e| format!("IOSurface {id} buffer: {e:?}"))?;
+                let t = buf.new_texture_with_iosurface_plane(&td, IoSurfacePlane::new(offset, bpr, planar))
+                    .map_err(|e| format!("texture over IOSurface {id} ({}x{}, row {}): {e:?}", io.width, io.height, io.bytes_per_row))?;
+                let hd = self.id();
+                out.extend(hd.to_le_bytes());
+                self.objs.insert(hd, Obj::SurfaceTexture(t, buf, m));
+            }
             TEXTURE_NEW => {		/* pmw_texture_desc */
-                let ty = r.u32()?; let fmt = r.u32()?; let usage = r.u32()?; let _storage = r.u32()?;
-                let (w, h, d, mips, samples, arr, opts) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-                let mut td = TextureDescriptor::texture_2d(me(fmt, "pixel format")?, w.max(1), h.max(1), false);
-                td.texture_type = me(ty, "texture type")?;
-                td.depth = d.max(1); td.mipmap_level_count = mips.max(1); td.sample_count = samples.max(1); td.array_length = arr.max(1);
-                td.usage = me(usage, "texture usage")?;
-                td.resource_options = ResourceOptions::from_raw(opts).map_err(|e| format!("{e:?}"))?;
+                let td = texture_desc(&mut r)?;
                 let t = dev.new_texture(&td).map_err(|e| format!("new_texture: {e:?}"))?;
                 let hd = self.id();
                 out.extend(hd.to_le_bytes());
@@ -519,7 +567,42 @@ fn serve(mut s: UnixStream) -> io::Result<()> {
     }
 }
 
+/// `--probe FILE...`: load each metallib as a program would, make every function and a compute pipeline for every kernel;
+/// prints one line per file and the first errors (for measuring the metallibs that Mac programs and frameworks ship).
+fn probe(files: &[String]) -> io::Result<()> {
+    let dev = device().map_err(io::Error::other)?;
+    for file in files {
+        let bytes = std::fs::read(file)?;
+        let lib = match dev.new_library_with_data(&bytes) {
+            Ok(l) => l,
+            Err(e) => { println!("LIB-FAIL {file}: {}", format!("{e:?}").chars().take(220).collect::<String>()); continue; }
+        };
+        let names = lib.function_names();
+        let (mut fok, mut kok, mut kern, mut errs) = (0, 0, 0, Vec::new());
+        for name in &names {
+            match lib.new_function_with_name(name) {
+                Ok(f) => {
+                    fok += 1;
+                    if matches!(f.function_type().map(|t| format!("{t:?}")).as_deref(), Ok("Kernel")) {
+                        kern += 1;
+                        match dev.new_compute_pipeline_state_with_function(&f, &PipelineOptions::default()) {
+                            Ok(_) => kok += 1,
+                            Err(e) => errs.push(format!("pso {name}: {}", format!("{e:?}").chars().take(200).collect::<String>())),
+                        }
+                    }
+                }
+                Err(e) => errs.push(format!("fn {name}: {}", format!("{e:?}").chars().take(200).collect::<String>())),
+            }
+        }
+        println!("LIB {file}: {} functions, {fok} made, kernels {kok}/{kern} pipelines", names.len());
+        for e in errs.iter().take(3) { println!("    {e}"); }
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--probe") { return probe(&args[2..]); }
     let path = std::env::args().nth(1).unwrap_or_else(|| "/var/run/pear-metal.sock".into());
     let _ = std::fs::remove_file(&path);
     let l = UnixListener::bind(&path)?;
