@@ -274,7 +274,14 @@ impl Session {
                 self.objs.insert(hd, Obj::RenderPso(pso));
             }
             LIBRARY_NEW => {
-                let lib = dev.new_library_with_data(r.rest()).map_err(|e| format!("new_library_with_data: {e:?}"))?;
+                let bytes = r.rest();
+                /* a metallib container ("MTLB"), or AIR bitcode alone (the bitcode wrapper 0x0b17c0de or "BC"): what a compiler without the container step gives */
+                let lib = if bytes.starts_with(b"MTLB") || !(bytes.starts_with(&[0xde, 0xc0, 0x17, 0x0b]) || bytes.starts_with(b"BC")) {
+                    dev.new_library_with_data(bytes).map_err(|e| format!("new_library_with_data: {e:?}"))?
+                } else {
+                    let air = metal2vulkan::library::Library::from_air(bytes).map_err(|e| format!("AIR: {e:?}"))?;
+                    dev.new_library_with_compile_library(air)
+                };
                 let names = lib.function_names();
                 let h = self.id();
                 out.extend(h.to_le_bytes());
