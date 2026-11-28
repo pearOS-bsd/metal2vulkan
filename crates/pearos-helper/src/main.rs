@@ -11,7 +11,7 @@
 
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::metal;
-use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource};
+use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor};
 use metal2vulkan_runtime::{
     BlitOption, Buffer, ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState, Device, Function,
     HostMemory, IoSurfacePlane, Library, LoadAction, Origin, PipelineOptions, Region, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
@@ -30,6 +30,7 @@ const HELLO: u32 = 1;
 const RELEASE: u32 = 2;
 const BUFFER_NEW: u32 = 10;
 const LIBRARY_NEW: u32 = 20;
+const LIBRARY_FILE: u32 = 22;
 const FUNCTION_NEW: u32 = 21;
 const TEXTURE_NEW: u32 = 11;
 const TEXTURE_REPLACE: u32 = 12;
@@ -335,13 +336,33 @@ impl Session {
                 if depth != 0 { desc.depth_format = Some(me(depth, "depth format")?); }
                 if stencil != 0 { desc.stencil_format = Some(me(stencil, "stencil format")?); }
                 desc.raster_sample_count = samples.max(1);
+                /* an optional vertex descriptor after pmw_render_desc: u32 n, n x {u32 attribute index, MTLVertexFormat, offset, buffer index}, u32 m, m x {u32 buffer index, stride, MTLVertexStepFunction, step rate} */
+                if r.p + 4 <= r.b.len() {
+                    let mut vd = VertexDescriptor::new();
+                    for _ in 0..r.u32()? {
+                        let (ix, fmt, off, buf) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                        vd.attributes.insert(ix, VertexAttributeDescriptor::new(me(fmt, "vertex format")?, off, buf));
+                    }
+                    for _ in 0..r.u32()? {
+                        let (buf, stride, step, rate) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                        let mut l = VertexBufferLayoutDescriptor::new(Some(stride));
+                        l.step_function = me(step, "vertex step function")?; l.step_rate = rate.max(1);
+                        vd.layouts.insert(buf, l);
+                    }
+                    if !vd.attributes.is_empty() { desc.vertex_descriptor = Some(vd); }
+                }
                 let pso = dev.new_render_pipeline_state(&desc, &PipelineOptions::default()).map_err(|e| format!("render pipeline: {e:?}"))?;
                 let hd = self.id();
                 out.extend(hd.to_le_bytes());
                 self.objs.insert(hd, Obj::RenderPso(pso));
             }
-            LIBRARY_NEW => {
-                let bytes = r.rest();
+            LIBRARY_NEW | LIBRARY_FILE => {
+                let file_bytes;
+                let bytes = if op == LIBRARY_FILE {
+                    let path = r.cstr()?;
+                    file_bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+                    &file_bytes[..]
+                } else { r.rest() };
                 /* a metallib container ("MTLB"), or AIR bitcode alone (the bitcode wrapper 0x0b17c0de or "BC"): what a compiler without the container step gives */
                 let lib = if bytes.starts_with(b"MTLB") || !(bytes.starts_with(&[0xde, 0xc0, 0x17, 0x0b]) || bytes.starts_with(b"BC")) {
                     dev.new_library_with_data(bytes).map_err(|e| format!("new_library_with_data: {e:?}"))?
