@@ -33,6 +33,8 @@ const LIBRARY_NEW: u32 = 20;
 const LIBRARY_FILE: u32 = 22;
 const FUNCTION_NEW: u32 = 21;
 const TEXTURE_NEW: u32 = 11;
+const TEXTURE_VIEW: u32 = 15;
+const BUFFER_TEXTURE: u32 = 16;
 const TEXTURE_REPLACE: u32 = 12;
 const TEXTURE_GET: u32 = 13;
 const TEXTURE_IOSURFACE: u32 = 14;
@@ -292,6 +294,21 @@ impl Session {
                 out.extend(hd.to_le_bytes());
                 self.objs.insert(hd, Obj::Texture(t));
             }
+            TEXTURE_VIEW => {		/* u64 texture, u32 MTLPixelFormat: newTextureViewWithPixelFormat: */
+                let th = r.u64()?; let fmt = r.u32()?;
+                let v = self.texture(th)?.new_texture_view(me(fmt, "pixel format")?).map_err(|e| format!("new_texture_view: {e:?}"))?;
+                let hd = self.id();
+                out.extend(hd.to_le_bytes());
+                self.objs.insert(hd, Obj::Texture(v));
+            }
+            BUFFER_TEXTURE => {		/* u64 buffer, u64 offset, u64 bytesPerRow, pmw_texture_desc: -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:] */
+                let bh = r.u64()?; let off = r.u64()?; let bpr = r.u64()?;
+                let td = texture_desc(&mut r)?;
+                let t = self.buffer(bh)?.new_texture(&td, off, bpr).map_err(|e| format!("buffer new_texture: {e:?}"))?;
+                let hd = self.id();
+                out.extend(hd.to_le_bytes());
+                self.objs.insert(hd, Obj::Texture(t));
+            }
             TEXTURE_REPLACE | TEXTURE_GET => {
                 let t = r.u64()?;
                 let (x, y, z, w, h, d) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
@@ -320,8 +337,9 @@ impl Session {
             RENDER_PSO_NEW => {		/* pmw_render_desc */
                 let vf = r.u64()?; let ff = r.u64()?;
                 let samples = r.u32()?; let depth = r.u32()?; let stencil = r.u32()?; let _pad = r.u32()?;
-                let mut desc = RenderPipelineDescriptor::new(StageSource::Function(self.function(vf)?.function_descriptor()));
-                if ff != 0 { desc.fragment = Some(StageSource::Function(self.function(ff)?.function_descriptor())); }
+                let mut vfd = self.function(vf)?.function_descriptor();
+                let mut ffd = if ff != 0 { Some(self.function(ff)?.function_descriptor()) } else { None };
+                let mut desc = RenderPipelineDescriptor::new(StageSource::Function(vfd.clone()));
                 for i in 0..8 {
                     let fmt = r.u32()?; let blend = r.u32()?;
                     let (sr, dr, ro, sa, da, ao, mask) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
@@ -351,6 +369,18 @@ impl Session {
                     }
                     if !vd.attributes.is_empty() { desc.vertex_descriptor = Some(vd); }
                 }
+                /* optional: the linked functions of the vertex and the fragment stage (MTLLinkedFunctions): u32 count, function handles */
+                for stage in 0..2 {
+                    if r.p + 4 > r.b.len() { break; }
+                    let n = r.u32()?;
+                    let mut lf = metal2vulkan::pipeline::LinkedFunctions::new();
+                    for _ in 0..n { let h = r.u64()?; lf = lf.with_function(self.function(h)?.linked_function()); }
+                    if n > 0 {
+                        if stage == 0 { vfd = vfd.with_linked(lf); } else if let Some(f) = ffd.take() { ffd = Some(f.with_linked(lf)); }
+                    }
+                }
+                desc.vertex = StageSource::Function(vfd);
+                desc.fragment = ffd.map(StageSource::Function);
                 let pso = dev.new_render_pipeline_state(&desc, &PipelineOptions::default()).map_err(|e| format!("render pipeline: {e:?}"))?;
                 let hd = self.id();
                 out.extend(hd.to_le_bytes());
@@ -396,7 +426,8 @@ impl Session {
                         cv = match (idx, nm) { (Some(i), _) => cv.with_index(i, v), (_, Some(s)) => cv.with_name(s, v), _ => cv };
                     }
                     let mut d = metal2vulkan_runtime::FunctionDescriptor::new(&name);
-                    d.constant_values = Some(cv);
+                    d.constant_values = if n > 0 || r.p >= r.b.len() { Some(cv) } else { None };
+                    if r.p < r.b.len() { let sn = r.cstr()?; if !sn.is_empty() { d = d.with_specialized_name(sn); } }	// MTLFunctionDescriptor.specializedName (optional, after the values)
                     lib.new_function_with_descriptor(&d).map_err(|e| format!("new_function_with_descriptor {name}: {e:?}"))?
                 } else {
                     lib.new_function_with_name(&name).map_err(|e| format!("new_function_with_name {name}: {e:?}"))?
