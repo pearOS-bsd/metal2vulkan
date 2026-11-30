@@ -380,7 +380,27 @@ impl Session {
                 let lh = r.u64()?;
                 let name = r.cstr()?;
                 let lib = match self.objs.get(&lh) { Some(Obj::Library(l)) => l, _ => return Err(format!("{lh} is not a library")) };
-                let f = lib.new_function_with_name(&name).map_err(|e| format!("new_function_with_name {name}: {e:?}"))?;
+                // optional: the function constant values (newFunctionWithName:constantValues:): u32 count, then per value u8 kind (0: by index, u32 index; 1: by name,
+                // a C string), u32 MTLDataType, u32 byte count, the bytes (PearMetalDriver reads them from MTLFunctionConstantValues' indexed and named arrays)
+                let f = if r.p < r.b.len() {
+                    let n = r.u32()?;
+                    let mut cv = metal2vulkan::library::FunctionConstantValues::defaults();
+                    for _ in 0..n {
+                        let kind = r.take(1)?[0];
+                        let (idx, nm) = if kind == 0 { (Some(r.u32()?), None) } else { (None, Some(r.cstr()?)) };
+                        let raw = r.u32()?;
+                        let len = r.u32()? as usize;
+                        let bytes = r.take(len)?.to_vec();
+                        let ty = metal::DataType::ALL.iter().copied().find(|d| d.as_raw() as u32 == raw).ok_or(format!("function constant: unknown MTLDataType {raw}"))?;
+                        let v = metal2vulkan::library::FunctionConstantValue::new(ty, bytes);
+                        cv = match (idx, nm) { (Some(i), _) => cv.with_index(i, v), (_, Some(s)) => cv.with_name(s, v), _ => cv };
+                    }
+                    let mut d = metal2vulkan_runtime::FunctionDescriptor::new(&name);
+                    d.constant_values = Some(cv);
+                    lib.new_function_with_descriptor(&d).map_err(|e| format!("new_function_with_descriptor {name}: {e:?}"))?
+                } else {
+                    lib.new_function_with_name(&name).map_err(|e| format!("new_function_with_name {name}: {e:?}"))?
+                };
                 let t = match f.function_type().map(|t| format!("{t:?}")).unwrap_or_default().as_str() { "Vertex" => 1u32, "Fragment" => 2, "Kernel" => 3, _ => 0 };
                 let h = self.id();
                 out.extend(h.to_le_bytes());
