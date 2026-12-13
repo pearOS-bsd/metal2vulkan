@@ -11,10 +11,11 @@
 
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::metal;
+use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor};
 use metal2vulkan_runtime::{
     BlitOption, Buffer, ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState, Device, Function,
-    HostMemory, IoSurfacePlane, Library, LoadAction, Origin, PipelineOptions, Region, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
+    DepthStencilState, HostMemory, IoSurfacePlane, Library, LoadAction, Origin, PipelineOptions, Region, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
     SamplerState, ScissorRect, Size, StoreAction, Texture, TextureDescriptor, Viewport,
 };
 use std::collections::HashMap;
@@ -28,6 +29,7 @@ use std::time::Duration;
 const VERSION: u32 = 1;
 const HELLO: u32 = 1;
 const RELEASE: u32 = 2;
+const LIMITS: u32 = 3;
 const BUFFER_NEW: u32 = 10;
 const LIBRARY_NEW: u32 = 20;
 const LIBRARY_FILE: u32 = 22;
@@ -41,6 +43,7 @@ const TEXTURE_IOSURFACE: u32 = 14;
 const COMPUTE_PSO_NEW: u32 = 30;
 const RENDER_PSO_NEW: u32 = 31;
 const SAMPLER_NEW: u32 = 32;
+const DEPTH_STENCIL_NEW: u32 = 33;
 const COMMIT: u32 = 40;
 const WAIT: u32 = 41;
 
@@ -54,6 +57,15 @@ const C_SET_SCISSOR: u16 = 32;
 const C_DRAW: u16 = 33;
 const C_DRAW_INDEXED: u16 = 34;
 const C_SET_CULL: u16 = 35;
+const C_SET_DEPTH_STENCIL: u16 = 36;
+const C_SET_STENCIL_REF: u16 = 37;
+const C_SET_BLEND_COLOR: u16 = 38;
+const C_SET_FILL_MODE: u16 = 39;
+const C_COPY_TEX_TEX: u16 = 44;
+const C_SET_DEPTH_BIAS: u16 = 45;
+const C_SET_DEPTH_CLIP: u16 = 46;
+const C_COPY_TEXTURE: u16 = 47;
+const C_GEN_MIPMAPS: u16 = 48;
 const C_COPY_BUF_TEX: u16 = 42;
 const C_COPY_TEX_BUF: u16 = 43;
 const C_BLIT_BEGIN: u16 = 3;
@@ -154,6 +166,19 @@ enum Obj {
     SurfaceTexture(Texture, #[allow(dead_code)] Buffer, #[allow(dead_code)] Mapping),
     Sampler(SamplerState),
     RenderPso(RenderPipelineState),
+    DepthStencil(DepthStencilState),
+}
+
+/// a pmw_stencil of the wire
+fn stencil_desc(r: &mut Rd) -> Res<StencilDescriptor> {
+    let mut s = StencilDescriptor::default();
+    s.stencil_compare_function = me(r.u32()?, "compare function")?;
+    s.stencil_failure_operation = me(r.u32()?, "stencil operation")?;
+    s.depth_failure_operation = me(r.u32()?, "stencil operation")?;
+    s.depth_stencil_pass_operation = me(r.u32()?, "stencil operation")?;
+    s.read_mask = r.u32()?;
+    s.write_mask = r.u32()?;
+    Ok(s)
 }
 
 /// a Metal enum value of the wire (u32) as the translator's type
@@ -249,6 +274,7 @@ impl Session {
                 out.extend(dev.name().as_bytes());
                 out.push(0);
             }
+            LIMITS => out.extend(dev.properties().max_buffer_length.to_le_bytes()),
             RELEASE => {
                 let h = r.u64()?;
                 self.prune();
@@ -333,6 +359,17 @@ impl Session {
                 let hd = self.id();
                 out.extend(hd.to_le_bytes());
                 self.objs.insert(hd, Obj::Sampler(st));
+            }
+            DEPTH_STENCIL_NEW => {		/* pmw_depth_stencil_desc */
+                let mut dd = DepthStencilDescriptor::default();
+                dd.depth_compare_function = me(r.u32()?, "compare function")?;
+                dd.depth_write_enabled = r.u32()? != 0;
+                dd.front_face_stencil = stencil_desc(&mut r)?;
+                dd.back_face_stencil = stencil_desc(&mut r)?;
+                let st = dev.new_depth_stencil_state(&dd).map_err(|e| format!("new_depth_stencil_state: {e:?}"))?;
+                let h = self.id();
+                out.extend(h.to_le_bytes());
+                self.objs.insert(h, Obj::DepthStencil(st));
             }
             RENDER_PSO_NEW => {		/* pmw_render_desc */
                 let vf = r.u64()?; let ff = r.u64()?;
@@ -543,6 +580,44 @@ impl Session {
                     let cull = a.u32()?; let wind = a.u32()?;
                     let enc = render.as_mut().ok_or("no render encoder")?;
                     enc.set_cull_mode(me(cull, "cull mode")?); enc.set_front_facing_winding(me(wind, "winding")?);
+                }
+                C_SET_DEPTH_STENCIL => {
+                    let h = a.u64()?;
+                    let st = match self.objs.get(&h) { Some(Obj::DepthStencil(x)) => Some(x), _ if h == 0 => None, _ => return Err(format!("{h} is not a depth stencil state")) };
+                    render.as_mut().ok_or("no render encoder")?.set_depth_stencil_state(st).map_err(e)?;
+                }
+                C_SET_STENCIL_REF => {
+                    let front = a.u32()?; let back = a.u32()?;
+                    render.as_mut().ok_or("no render encoder")?.set_stencil_reference_values(front, back);
+                }
+                C_SET_BLEND_COLOR => {
+                    let (r_, g, b, al) = (a.f32()?, a.f32()?, a.f32()?, a.f32()?);
+                    render.as_mut().ok_or("no render encoder")?.set_blend_color(r_, g, b, al);
+                }
+                C_SET_FILL_MODE => {
+                    let m = a.u32()?;
+                    render.as_mut().ok_or("no render encoder")?.set_triangle_fill_mode(me(m, "fill mode")?).map_err(e)?;
+                }
+                C_SET_DEPTH_BIAS => {
+                    let (bias, slope, clamp) = (a.f32()?, a.f32()?, a.f32()?);
+                    render.as_mut().ok_or("no render encoder")?.set_depth_bias(bias, slope, clamp).map_err(e)?;
+                }
+                C_SET_DEPTH_CLIP => {
+                    let m = a.u32()?;
+                    render.as_mut().ok_or("no render encoder")?.set_depth_clip_mode(me(m, "depth clip mode")?).map_err(e)?;
+                }
+                C_COPY_TEX_TEX => {
+                    let t = a.u64()?; let slice = a.u64()?; let level = a.u64()?; let o = Origin::new(a.u64()?, a.u64()?, a.u64()?); let sz = size3(&mut a)?;
+                    let d = a.u64()?; let dslice = a.u64()?; let dlevel = a.u64()?; let doff = Origin::new(a.u64()?, a.u64()?, a.u64()?);
+                    blit.as_mut().ok_or("no blit encoder")?.copy_from_texture_to_texture(self.texture(t)?, slice, level, o, sz, self.texture(d)?, dslice, dlevel, doff).map_err(e)?;
+                }
+                C_COPY_TEXTURE => {
+                    let t = a.u64()?; let d = a.u64()?;
+                    blit.as_mut().ok_or("no blit encoder")?.copy_texture(self.texture(t)?, self.texture(d)?).map_err(e)?;
+                }
+                C_GEN_MIPMAPS => {
+                    let t = a.u64()?;
+                    blit.as_mut().ok_or("no blit encoder")?.generate_mipmaps(self.texture(t)?).map_err(e)?;
                 }
                 C_DRAW => {
                     let prim = a.u32()?; let _pad = a.u32()?; let start = a.u64()?; let count = a.u64()?; let inst = a.u64()?; let base = a.u64()?;
