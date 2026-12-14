@@ -12,10 +12,12 @@
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::metal;
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
+use metal2vulkan::bind::ArgumentDescriptor;
+use metal2vulkan::metal::TextureSwizzleChannels;
 use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor};
 use metal2vulkan_runtime::{
     BlitOption, Buffer, ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState, Device, Function,
-    DepthStencilState, HostMemory, IoSurfacePlane, Library, LoadAction, Origin, PipelineOptions, Region, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
+    ArgumentEncoder, DepthStencilState, HostMemory, ResourceRef, IoSurfacePlane, Library, LoadAction, Origin, PipelineOptions, Region, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
     SamplerState, ScissorRect, Size, StoreAction, Texture, TextureDescriptor, Viewport,
 };
 use std::collections::HashMap;
@@ -44,6 +46,10 @@ const COMPUTE_PSO_NEW: u32 = 30;
 const RENDER_PSO_NEW: u32 = 31;
 const SAMPLER_NEW: u32 = 32;
 const DEPTH_STENCIL_NEW: u32 = 33;
+const TEXTURE_VIEW_FULL: u32 = 17;
+const ARGENC_NEW: u32 = 34;
+const ARGENC_ARGS: u32 = 35;
+const ARGENC_SET: u32 = 36;
 const COMMIT: u32 = 40;
 const WAIT: u32 = 41;
 
@@ -66,6 +72,11 @@ const C_SET_DEPTH_BIAS: u16 = 45;
 const C_SET_DEPTH_CLIP: u16 = 46;
 const C_COPY_TEXTURE: u16 = 47;
 const C_GEN_MIPMAPS: u16 = 48;
+const C_DISPATCH_INDIRECT: u16 = 22;
+const C_DRAW_INDIRECT: u16 = 49;
+const C_DRAW_INDEXED_INDIRECT: u16 = 50;
+const C_SET_LINE_WIDTH: u16 = 51;
+const C_USE_RESOURCE: u16 = 52;
 const C_COPY_BUF_TEX: u16 = 42;
 const C_COPY_TEX_BUF: u16 = 43;
 const C_BLIT_BEGIN: u16 = 3;
@@ -167,6 +178,7 @@ enum Obj {
     Sampler(SamplerState),
     RenderPso(RenderPipelineState),
     DepthStencil(DepthStencilState),
+    Encoder(ArgumentEncoder),
 }
 
 /// a pmw_stencil of the wire
@@ -311,6 +323,7 @@ impl Session {
                     .map_err(|e| format!("texture over IOSurface {id} ({}x{}, row {}): {e:?}", io.width, io.height, io.bytes_per_row))?;
                 let hd = self.id();
                 out.extend(hd.to_le_bytes());
+                out.extend(t.gpu_resource_id().0.to_le_bytes());
                 self.objs.insert(hd, Obj::SurfaceTexture(t, buf, m));
             }
             TEXTURE_NEW => {		/* pmw_texture_desc */
@@ -318,6 +331,7 @@ impl Session {
                 let t = dev.new_texture(&td).map_err(|e| format!("new_texture: {e:?}"))?;
                 let hd = self.id();
                 out.extend(hd.to_le_bytes());
+                out.extend(t.gpu_resource_id().0.to_le_bytes());
                 self.objs.insert(hd, Obj::Texture(t));
             }
             TEXTURE_VIEW => {		/* u64 texture, u32 MTLPixelFormat: newTextureViewWithPixelFormat: */
@@ -325,6 +339,7 @@ impl Session {
                 let v = self.texture(th)?.new_texture_view(me(fmt, "pixel format")?).map_err(|e| format!("new_texture_view: {e:?}"))?;
                 let hd = self.id();
                 out.extend(hd.to_le_bytes());
+                out.extend(v.gpu_resource_id().0.to_le_bytes());
                 self.objs.insert(hd, Obj::Texture(v));
             }
             BUFFER_TEXTURE => {		/* u64 buffer, u64 offset, u64 bytesPerRow, pmw_texture_desc: -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:] */
@@ -333,6 +348,7 @@ impl Session {
                 let t = self.buffer(bh)?.new_texture(&td, off, bpr).map_err(|e| format!("buffer new_texture: {e:?}"))?;
                 let hd = self.id();
                 out.extend(hd.to_le_bytes());
+                out.extend(t.gpu_resource_id().0.to_le_bytes());
                 self.objs.insert(hd, Obj::Texture(t));
             }
             TEXTURE_REPLACE | TEXTURE_GET => {
@@ -358,7 +374,64 @@ impl Session {
                 let st = dev.new_sampler_state(&sd).map_err(|e| format!("new_sampler_state: {e:?}"))?;
                 let hd = self.id();
                 out.extend(hd.to_le_bytes());
+                out.extend(st.gpu_resource_id().0.to_le_bytes());
                 self.objs.insert(hd, Obj::Sampler(st));
+            }
+            TEXTURE_VIEW_FULL => {		/* newTextureViewWithPixelFormat:textureType:levels:slices:swizzle: */
+                let t = r.u64()?; let fmt = r.u32()?; let ty = r.u32()?; let swz = r.u32()? != 0;
+                let (cr, cg, cb_, ca) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                let (l0, ln, s0, sn) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+                let src = self.texture(t)?;
+                let v = if swz {
+                    let ch = TextureSwizzleChannels { red: me(cr, "swizzle")?, green: me(cg, "swizzle")?, blue: me(cb_, "swizzle")?, alpha: me(ca, "swizzle")? };
+                    src.new_texture_view_with_swizzle(me(fmt, "pixel format")?, me(ty, "texture type")?, l0..l0 + ln, s0..s0 + sn, ch)
+                } else {
+                    src.new_texture_view_with_levels_slices(me(fmt, "pixel format")?, me(ty, "texture type")?, l0..l0 + ln, s0..s0 + sn)
+                }.map_err(|e| format!("texture view: {e:?}"))?;
+                let h = self.id();
+                out.extend(h.to_le_bytes());
+                out.extend(v.gpu_resource_id().0.to_le_bytes());
+                self.objs.insert(h, Obj::Texture(v));
+            }
+            ARGENC_NEW => {		/* u64 function, u32 buffer index */
+                let fh = r.u64()?; let index = r.u32()?;
+                let enc = self.function(fh)?.new_argument_encoder_with_buffer_index(index).map_err(|e| format!("argument encoder: {e:?}"))?;
+                let h = self.id();
+                out.extend(h.to_le_bytes()); out.extend(enc.encoded_length().to_le_bytes()); out.extend(enc.alignment().to_le_bytes());
+                self.objs.insert(h, Obj::Encoder(enc));
+            }
+            ARGENC_ARGS => {		/* u32 n, n x {u32 dataType, index, arrayLength, access, textureType, constantBlockAlignment} */
+                let n = r.u32()?;
+                if n > 1024 { return Err("too many argument descriptors".into()); }
+                let mut args = Vec::new();
+                for _ in 0..n {
+                    let dt = r.u32()?; let index = r.u32()?;
+                    let mut d = ArgumentDescriptor::new(me(dt, "data type")?, index);
+                    d.array_length = r.u32()?; d.access = me(r.u32()?, "access")?; d.texture_type = me(r.u32()?, "texture type")?; d.constant_block_alignment = r.u32()?;
+                    args.push(d);
+                }
+                let enc = dev.new_argument_encoder_with_arguments(&args).map_err(|e| format!("argument encoder: {e:?}"))?;
+                let h = self.id();
+                out.extend(h.to_le_bytes()); out.extend(enc.encoded_length().to_le_bytes()); out.extend(enc.alignment().to_le_bytes());
+                self.objs.insert(h, Obj::Encoder(enc));
+            }
+            ARGENC_SET => {		/* u64 encoder, u64 argument buffer, u64 offset, u32 kind (0 buffer, 1 texture, 2 sampler, 3 where is the constant), u32 index, u64 object, u64 object offset */
+                let eh = r.u64()?; let ab = r.u64()?; let aoff = r.u64()?; let kind = r.u32()?; let index = r.u32()?; let h = r.u64()?; let off = r.u64()?;
+                let mut enc = match self.objs.get(&eh) { Some(Obj::Encoder(x)) => x.clone(), _ => return Err(format!("{eh} is not an argument encoder")) };
+                let target = self.buffer(ab)?;
+                let e = |x: metal2vulkan_runtime::Error| format!("argument encoder: {x:?}");
+                enc.set_argument_buffer(Some(target), aoff).map_err(e)?;
+                match kind {
+                    0 => { let b = if h == 0 { None } else { Some(self.buffer(h)?) }; enc.set_buffer(b, off, index).map_err(e)?; }
+                    1 => { let t = if h == 0 { None } else { Some(self.texture(h)?) }; enc.set_texture(t, index).map_err(e)?; }
+                    2 => { let x = match self.objs.get(&h) { Some(Obj::Sampler(x)) => Some(x), _ if h == 0 => None, _ => return Err(format!("{h} is not a sampler")) }; enc.set_sampler_state(x, index).map_err(e)?; }
+                    3 => {
+                        let at = enc.constant_data(index).map_err(e)?.as_ptr() as u64;
+                        let base = target.contents().ok_or("the argument buffer has no contents")?.as_ptr() as u64;
+                        out.extend((at - base).to_le_bytes());
+                    }
+                    _ => return Err(format!("argument kind {kind}")),
+                }
             }
             DEPTH_STENCIL_NEW => {		/* pmw_depth_stencil_desc */
                 let mut dd = DepthStencilDescriptor::default();
@@ -580,6 +653,34 @@ impl Session {
                     let cull = a.u32()?; let wind = a.u32()?;
                     let enc = render.as_mut().ok_or("no render encoder")?;
                     enc.set_cull_mode(me(cull, "cull mode")?); enc.set_front_facing_winding(me(wind, "winding")?);
+                }
+                C_DISPATCH_INDIRECT => {
+                    let b = a.u64()?; let off = a.u64()?; let t = size3(&mut a)?;
+                    compute.as_mut().ok_or("no compute encoder")?.dispatch_threadgroups_indirect(self.buffer(b)?, off, t).map_err(e)?;
+                }
+                C_DRAW_INDIRECT => {
+                    let prim = a.u32()?; let _pad = a.u32()?; let b = a.u64()?; let off = a.u64()?;
+                    let pt: metal::PrimitiveType = me(prim, "primitive")?;
+                    render.as_mut().ok_or("no render encoder")?.draw_primitives_indirect(pt, self.buffer(b)?, off).map_err(e)?;
+                }
+                C_DRAW_INDEXED_INDIRECT => {
+                    let prim = a.u32()?; let it = a.u32()?; let ib = a.u64()?; let iboff = a.u64()?; let b = a.u64()?; let off = a.u64()?;
+                    let pt: metal::PrimitiveType = me(prim, "primitive")?;
+                    render.as_mut().ok_or("no render encoder")?.draw_indexed_primitives_indirect(pt, me(it, "index type")?, self.buffer(ib)?, iboff, self.buffer(b)?, off).map_err(e)?;
+                }
+                C_SET_LINE_WIDTH => {
+                    let w = a.f32()?;
+                    render.as_mut().ok_or("no render encoder")?.set_line_width(w).map_err(e)?;
+                }
+                C_USE_RESOURCE => {	/* u32 encoder (0 compute, 1 render), u32 MTLResourceUsage, u32 MTLRenderStages, u32 texture?, u64 handle */
+                    let kind = a.u32()?; let usage = a.u32()?; let stages = a.u32()?; let is_tex = a.u32()? != 0; let h = a.u64()?;
+                    let res = if is_tex { ResourceRef::Texture(self.texture(h)?) } else { ResourceRef::Buffer(self.buffer(h)?) };
+                    let usage: metal::ResourceUsage = me(usage, "resource usage")?;
+                    if kind == 0 {
+                        compute.as_mut().ok_or("no compute encoder")?.use_resource(res, usage).map_err(e)?;
+                    } else {
+                        render.as_mut().ok_or("no render encoder")?.use_resource(res, usage, me(stages, "render stages")?).map_err(e)?;
+                    }
                 }
                 C_SET_DEPTH_STENCIL => {
                     let h = a.u64()?;
