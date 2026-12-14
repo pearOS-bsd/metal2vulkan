@@ -36,6 +36,7 @@ const BUFFER_NEW: u32 = 10;
 const LIBRARY_NEW: u32 = 20;
 const LIBRARY_FILE: u32 = 22;
 const FUNCTION_NEW: u32 = 21;
+const LIBRARY_SOURCE: u32 = 23;
 const TEXTURE_NEW: u32 = 11;
 const TEXTURE_VIEW: u32 = 15;
 const BUFFER_TEXTURE: u32 = 16;
@@ -195,6 +196,28 @@ fn stencil_desc(r: &mut Rd) -> Res<StencilDescriptor> {
 
 /// a Metal enum value of the wire (u32) as the translator's type
 fn me<T: TryFrom<u32>>(v: u32, what: &str) -> Res<T> { T::try_from(v).map_err(|_| format!("{what} {v} not known")) }
+
+/* Metal Shading Language to AIR bitcode: pear-msl (pearOS-bsd/Metal compiler/, BSD: clang with the front end of reef-src), a process of its own next to
+ * this one ($PEAR_MSL for another path).  It keeps LLVM (Apache-2.0) out of this GPL-2.0 program, and a source that crashes clang ends only that compile.
+ * -> (bitcode, warnings); the error is the compiler's diagnostics, as MTLLibraryErrorCompileFailure carries them on a Mac. */
+fn compile_msl(args: &[String], source: &[u8]) -> Res<(Vec<u8>, Vec<u8>)> {
+    use std::process::{Command, Stdio};
+    let path = match std::env::var_os("PEAR_MSL") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("pear-msl"),
+    };
+    let mut child = Command::new(&path).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| format!("newLibraryWithSource: no Metal compiler ({}: {e})", path.display()))?;
+    let mut input = child.stdin.take().ok_or("no stdin")?;
+    let output = std::thread::scope(|s| {
+        s.spawn(move || { let _ = input.write_all(source); });	/* dropped at the end: the compiler sees the end of the source */
+        child.wait_with_output()
+    }).map_err(|e| format!("pear-msl: {e}"))?;
+    if output.status.success() { return Ok((output.stdout, output.stderr)); }
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.status.code() == Some(1) && !log.is_empty() { return Err(log); }
+    Err(format!("the Metal compiler failed ({})\n{log}", output.status))
+}
 
 struct Session {
     objs: HashMap<u64, Obj>,
@@ -513,6 +536,26 @@ impl Session {
                 let names = lib.function_names();
                 let h = self.id();
                 out.extend(h.to_le_bytes());
+                for n in names { out.extend(n.as_bytes()); out.push(0); }
+                self.objs.insert(h, Obj::Library(lib));
+            }
+            LIBRARY_SOURCE => {
+                /* newLibraryWithSource: (pmw.h PMW_LIBRARY_SOURCE): pear-msl makes AIR bitcode of the source, which is loaded as bare AIR */
+                let version = r.u32()?;
+                let flags = r.u32()?;
+                let n = r.u32()?;
+                let mut args = Vec::new();
+                if version != 0 { args.push("--std".to_string()); args.push(format!("{}.{}", version >> 16, version & 0xffff)); }
+                if flags & 1 != 0 { args.push("--no-fast-math".to_string()); }
+                for _ in 0..n { args.push("-D".to_string()); args.push(r.cstr()?); }
+                let (air, warnings) = compile_msl(&args, r.rest())?;
+                let air = metal2vulkan::library::Library::from_air(&air).map_err(|e| format!("AIR: {e:?}"))?;
+                let lib = dev.new_library_with_compile_library(air);
+                let names = lib.function_names();
+                let h = self.id();
+                out.extend(h.to_le_bytes());
+                out.extend((warnings.len() as u32).to_le_bytes());
+                out.extend(&warnings);
                 for n in names { out.extend(n.as_bytes()); out.push(0); }
                 self.objs.insert(h, Obj::Library(lib));
             }
