@@ -13,3 +13,5 @@ What pearOS needs from it, in order:
 What is added here: the helper process (a C ABI / socket front for `PearMetalDriver`), IOSurface-backed textures, a FreeBSD build.  Changes go on the `pearos` branch and are kept small and mergeable upstream.
 
 Apple files are never committed here: the metallibs come from the owner's Mac at run time.
+
+`newLibraryWithSource:` (the helper's `LIBRARY_SOURCE` request) runs `pear-msl`, built from pearOS-bsd/Metal `compiler/` and installed beside the helper (`PEAR_MSL` names another path).  It is a separate process: LLVM is not linked into this program.  See Metal `docs/MSL.md`.
