@@ -16,7 +16,7 @@ use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor
 use metal2vulkan_runtime::{
     BlitOption, Buffer, ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState, Device, Function,
     DepthStencilState, HostMemory, IoSurfacePlane, Library, LoadAction, Origin, PipelineOptions, Region, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
-    SamplerState, ScissorRect, Size, StoreAction, Texture, TextureDescriptor, Viewport,
+    SamplerState, ScissorRect, Size, StoreAction, Texture, TextureDescriptor, Viewport, VisibilityResultMode, VisibilityResultType,
 };
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -538,6 +538,15 @@ impl Session {
                     if dt != 0 { let da = &mut pass.depth_attachment; da.texture = Some(self.texture(dt)?.clone()); da.load_action = load_action(dl); da.store_action = store_action(ds); da.clear_depth = dc; }
                     let st = a.u64()?; let sl = a.u32()?; let ss = a.u32()?; let sc = a.u32()?;
                     if st != 0 { let sa = &mut pass.stencil_attachment; sa.texture = Some(self.texture(st)?.clone()); sa.load_action = load_action(sl); sa.store_action = store_action(ss); sa.clear_stencil = sc; }
+                    /* visibilityResultBuffer and visibilityResultType (a driver older than this field sends a shorter record) */
+                    a.u32()?;
+                    if a.p + 16 <= a.b.len() {
+                        let vb = a.u64()?; let vt = a.u32()?;
+                        if vb != 0 {
+                            pass.visibility_result_buffer = Some(self.buffer(vb)?.clone());
+                            pass.visibility_result_type = if vt == 1 { VisibilityResultType::Accumulate } else { VisibilityResultType::Reset };
+                        }
+                    }
                     render = Some(cb.render_command_encoder(&pass).map_err(e)?);
                 }
                 C_END => {
@@ -575,6 +584,11 @@ impl Session {
                 C_SET_SCISSOR => {
                     let sr = ScissorRect { x: a.u64()?, y: a.u64()?, width: a.u64()?, height: a.u64()? };
                     render.as_mut().ok_or("no render encoder")?.set_scissor_rect(sr).map_err(e)?;
+                }
+                C_SET_VISIBILITY => {
+                    let m = a.u32()?; a.u32()?; let off = a.u64()?;
+                    let mode = match m { 0 => VisibilityResultMode::Disabled, 1 => VisibilityResultMode::Boolean, 2 => VisibilityResultMode::Counting, _ => return Err(format!("visibility mode {m} not known")) };
+                    render.as_mut().ok_or("no render encoder")?.set_visibility_result_mode(mode, off).map_err(e)?;
                 }
                 C_SET_CULL => {
                     let cull = a.u32()?; let wind = a.u32()?;
