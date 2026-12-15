@@ -14,11 +14,12 @@ use metal2vulkan::metal;
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::bind::ArgumentDescriptor;
 use metal2vulkan::metal::TextureSwizzleChannels;
-use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor};
+use metal2vulkan::pipeline::{ColorAttachmentDescriptor, ComputePipelineDescriptor, RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor};
 use metal2vulkan_runtime::{
     BlitOption, Buffer, ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState, Device, Function,
     ArgumentEncoder, DepthStencilState, HostMemory, ResourceRef, IoSurfacePlane, Library, LoadAction, Origin, PipelineOptions, Region, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
     SamplerState, ScissorRect, Size, StoreAction, Texture, TextureDescriptor, Viewport, VisibilityResultMode, VisibilityResultType,
+    FunctionHandle, VisibleFunctionTable, VisibleFunctionTableDescriptor,
 };
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -44,6 +45,9 @@ const TEXTURE_REPLACE: u32 = 12;
 const TEXTURE_GET: u32 = 13;
 const TEXTURE_IOSURFACE: u32 = 14;
 const COMPUTE_PSO_NEW: u32 = 30;
+const FUNCTION_HANDLE: u32 = 37;
+const VFT_NEW: u32 = 38;
+const VFT_SET: u32 = 39;
 const RENDER_PSO_NEW: u32 = 31;
 const SAMPLER_NEW: u32 = 32;
 const DEPTH_STENCIL_NEW: u32 = 33;
@@ -55,6 +59,8 @@ const COMMIT: u32 = 40;
 const WAIT: u32 = 41;
 
 const C_COMPUTE_BEGIN: u16 = 1;
+const C_SET_VFT: u16 = 54;
+const C_SET_VISIBILITY: u16 = 53;
 const C_RENDER_BEGIN: u16 = 2;
 const C_SET_TEXTURE: u16 = 13;
 const C_SET_SAMPLER: u16 = 14;
@@ -180,6 +186,8 @@ enum Obj {
     RenderPso(RenderPipelineState),
     DepthStencil(DepthStencilState),
     Encoder(ArgumentEncoder),
+    Handle(FunctionHandle),
+    FnTable(VisibleFunctionTable),
 }
 
 /// a pmw_stencil of the wire
@@ -593,14 +601,52 @@ impl Session {
             }
             COMPUTE_PSO_NEW => {
                 let fh = r.u64()?;
-                let f = match self.objs.get(&fh) { Some(Obj::Function(f)) => f, _ => return Err(format!("{fh} is not a function")) };
-                let pso = dev.new_compute_pipeline_state_with_function(f, &PipelineOptions::default()).map_err(|e| format!("compute pipeline: {e:?}"))?;
+                // optional: the linked functions of the kernel (MTLLinkedFunctions): u32 n, n function handles (`functions`), u32 m, m handles (`privateFunctions`)
+                let mut fd = self.function(fh)?.function_descriptor();
+                if r.p + 4 <= r.b.len() {
+                    let mut lf = metal2vulkan::pipeline::LinkedFunctions::new();
+                    let n = r.u32()?;
+                    for _ in 0..n { let h = r.u64()?; lf = lf.with_function(self.function(h)?.linked_function()); }
+                    let m = if r.p + 4 <= r.b.len() { r.u32()? } else { 0 };
+                    for _ in 0..m { let h = r.u64()?; lf = lf.with_private_function(self.function(h)?.linked_function()); }
+                    if n + m > 0 { fd = fd.with_linked(lf); }
+                }
+                let desc = ComputePipelineDescriptor::new(StageSource::Function(fd));
+                let pso = dev.new_compute_pipeline_state(&desc, &PipelineOptions::default()).map_err(|e| format!("compute pipeline: {e:?}"))?;
                 let h = self.id();
                 out.extend(h.to_le_bytes());
                 out.extend(pso.max_total_threads_per_threadgroup().to_le_bytes());
                 out.extend(pso.thread_execution_width().to_le_bytes());
                 out.extend(pso.static_threadgroup_memory_length().to_le_bytes());
                 self.objs.insert(h, Obj::ComputePso(pso));
+            }
+            FUNCTION_HANDLE => {	/* u64 compute pipeline, u64 function -> u32 found, u64 handle (functionHandleWithFunction:) */
+                let ph = r.u64()?; let fh = r.u64()?;
+                let pso = match self.objs.get(&ph) { Some(Obj::ComputePso(p)) => p, _ => return Err(format!("{ph} is not a compute pipeline")) };
+                let got = pso.function_handle(self.function(fh)?).map_err(|e| format!("function handle: {e:?}"))?;
+                match got {
+                    Some(fhd) => { let h = self.id(); out.extend(1u32.to_le_bytes()); out.extend(h.to_le_bytes()); self.objs.insert(h, Obj::Handle(fhd)); }
+                    None => { out.extend(0u32.to_le_bytes()); out.extend(0u64.to_le_bytes()); }
+                }
+            }
+            VFT_NEW => {		/* u64 compute pipeline, u64 function count -> u64 table, u64 resource id, u64 allocated size */
+                let ph = r.u64()?; let n = r.u64()?;
+                let pso = match self.objs.get(&ph) { Some(Obj::ComputePso(p)) => p, _ => return Err(format!("{ph} is not a compute pipeline")) };
+                let t = pso.new_visible_function_table(&VisibleFunctionTableDescriptor::new(n)).map_err(|e| format!("visible function table: {e:?}"))?;
+                let h = self.id();
+                out.extend(h.to_le_bytes());
+                out.extend(t.gpu_resource_id().0.to_le_bytes());
+                out.extend(t.allocated_size().to_le_bytes());
+                self.objs.insert(h, Obj::FnTable(t));
+            }
+            VFT_SET => {		/* u64 table, u32 first, u32 n, n x u64 function handle (0: null entry) */
+                let th = r.u64()?; let first = r.u32()?; let n = r.u32()?;
+                let mut hs = Vec::new();
+                for _ in 0..n { hs.push(r.u64()?); }
+                let table = match self.objs.get(&th) { Some(Obj::FnTable(t)) => t, _ => return Err(format!("{th} is not a function table")) };
+                let mut fs: Vec<Option<&FunctionHandle>> = Vec::new();
+                for h in &hs { fs.push(if *h == 0 { None } else { match self.objs.get(h) { Some(Obj::Handle(f)) => Some(f), _ => return Err(format!("{h} is not a function handle")) } }); }
+                table.set_functions(&fs, first).map_err(|e| format!("set_functions: {e:?}"))?;
             }
             COMMIT => {
                 let qid = r.u64()?;
@@ -818,6 +864,11 @@ impl Session {
                         1 => { render.as_mut().ok_or("no render encoder")?.set_vertex_bytes(a.rest(), index).map_err(e)?; }
                         _ => { render.as_mut().ok_or("no render encoder")?.set_fragment_bytes(a.rest(), index).map_err(e)?; }
                     }
+                }
+                C_SET_VFT => {
+                    let _stage = a.u32()?; let index = a.u32()?; let h = a.u64()?;
+                    let t = if h == 0 { None } else { match self.objs.get(&h) { Some(Obj::FnTable(t)) => Some(t), _ => return Err(format!("{h} is not a function table")) } };
+                    compute.as_mut().ok_or("no compute encoder")?.set_visible_function_table(t, index).map_err(e)?;
                 }
                 C_SET_TG_MEMORY => {
                     let index = a.u32()?; let len = a.u32()?;
