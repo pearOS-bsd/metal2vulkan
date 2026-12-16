@@ -594,7 +594,7 @@ impl Session {
                 } else {
                     lib.new_function_with_name(&name).map_err(|e| format!("new_function_with_name {name}: {e:?}"))?
                 };
-                let t = match f.function_type().map(|t| format!("{t:?}")).unwrap_or_default().as_str() { "Vertex" => 1u32, "Fragment" => 2, "Kernel" => 3, _ => 0 };
+                let t = match f.function_type().map(|t| format!("{t:?}")).unwrap_or_default().as_str() { "Vertex" => 1u32, "Fragment" => 2, "Kernel" => 3, "Visible" => 5, "Intersection" => 6, "Mesh" => 7, "Object" => 8, _ => 0 };
                 let h = self.id();
                 out.extend(h.to_le_bytes());
                 out.extend(t.to_le_bytes());
