@@ -38,6 +38,9 @@ const LIBRARY_NEW: u32 = 20;
 const LIBRARY_FILE: u32 = 22;
 const FUNCTION_NEW: u32 = 21;
 const LIBRARY_SOURCE: u32 = 23;
+const DYNLIB_NEW: u32 = 24;
+const DYNLIB_FILE: u32 = 25;
+const DYNLIB_SERIALIZE: u32 = 26;
 const TEXTURE_NEW: u32 = 11;
 const TEXTURE_VIEW: u32 = 15;
 const BUFFER_TEXTURE: u32 = 16;
@@ -188,6 +191,7 @@ enum Obj {
     Encoder(ArgumentEncoder),
     Handle(FunctionHandle),
     FnTable(VisibleFunctionTable),
+    DynLib(metal2vulkan_runtime::DynamicLibrary),
 }
 
 /// a pmw_stencil of the wire
@@ -300,6 +304,20 @@ impl Session {
     }
     fn function(&self, h: u64) -> Res<&Function> {
         match self.objs.get(&h) { Some(Obj::Function(f)) => Ok(f), _ => Err(format!("{h} is not a function")) }
+    }
+    /// the dynamic libraries a pipeline stage links: u32 count, then handles
+    fn read_dynlibs(&self, r: &mut Rd) -> Res<metal2vulkan::pipeline::DynamicLibraries> {
+        let n = r.u32()?;
+        let mut libs = metal2vulkan::pipeline::DynamicLibraries::default();
+        for _ in 0..n {
+            let h = r.u64()?;
+            match self.objs.get(&h) { Some(Obj::DynLib(d)) => libs = libs.with_preloaded(d.preloaded_library()), _ => return Err(format!("{h} is not a dynamic library")) }
+        }
+        Ok(libs)
+    }
+    fn with_dynlibs(&self, fd: metal2vulkan::pipeline::FunctionDescriptor, r: &mut Rd) -> Res<metal2vulkan::pipeline::FunctionDescriptor> {
+        let libs = self.read_dynlibs(r)?;
+        Ok(if libs.is_empty() { fd } else { fd.with_libraries(libs) })
     }
     fn buffer(&self, h: u64) -> Res<&Buffer> {
         match self.objs.get(&h) { Some(Obj::Buffer(b, _)) => Ok(b), _ => Err(format!("{h} is not a buffer")) }
@@ -521,6 +539,11 @@ impl Session {
                         if stage == 0 { vfd = vfd.with_linked(lf); } else if let Some(f) = ffd.take() { ffd = Some(f.with_linked(lf)); }
                     }
                 }
+                /* optional: the dynamic libraries of the vertex and the fragment stage (vertexPreloadedLibraries, fragmentPreloadedLibraries, the libraries of the functions' compile options): u32 count, handles */
+                for stage in 0..2 {
+                    if r.p + 4 > r.b.len() { break; }
+                    if stage == 0 { vfd = self.with_dynlibs(vfd, &mut r)?; } else if let Some(f) = ffd.take() { ffd = Some(self.with_dynlibs(f, &mut r)?); } else { self.read_dynlibs(&mut r)?; }
+                }
                 desc.vertex = StageSource::Function(vfd);
                 desc.fragment = ffd.map(StageSource::Function);
                 let pso = dev.new_render_pipeline_state(&desc, &PipelineOptions::default()).map_err(|e| format!("render pipeline: {e:?}"))?;
@@ -557,9 +580,27 @@ impl Session {
                 if version != 0 { args.push("--std".to_string()); args.push(format!("{}.{}", version >> 16, version & 0xffff)); }
                 if flags & 1 != 0 { args.push("--no-fast-math".to_string()); }
                 for _ in 0..n { args.push("-D".to_string()); args.push(r.cstr()?); }
+                // dynamic libraries: flags & 2 = MTLLibraryTypeDynamic, then its install name; flags & 4 = linked against dynamic libraries (MTLCompileOptions.libraries): u32 count, the install names
+                let install = if flags & 2 != 0 { Some(r.cstr()?) } else { None };
+                let mut links = Vec::new();
+                if flags & 4 != 0 { for _ in 0..r.u32()? { links.push(r.cstr()?); } }
+                if install.is_some() { args.push("--dynamic".to_string()); }
+                for l in &links { args.push("--link".to_string()); args.push(l.clone()); }
                 let (air, warnings) = compile_msl(&args, r.rest())?;
                 let air = metal2vulkan::library::Library::from_air(&air).map_err(|e| format!("AIR: {e:?}"))?;
-                let lib = dev.new_library_with_compile_library(air);
+                let lib = match &install {
+                    // a dynamic library is a metallib of file type 2 (Apple's container: its exports share the one module, HDYN names it and what it links against)
+                    Some(name) => {
+                        let exports: Vec<String> = air.functions().map(|i| i.name.to_string()).collect();
+                        if exports.is_empty() { return Err("a dynamic library exports nothing: mark its functions [[visible]]".into()); }
+                        let module = metal2vulkan_devtools::metallib::wrap(air.bytes());
+                        let functions: Vec<metal2vulkan_devtools::metallib::MtlbFunction> = exports.iter().map(|n| metal2vulkan_devtools::metallib::MtlbFunction {
+                            name: n, type_code: 3, bitcode: module.clone(), constants: Vec::new(), public: Vec::new(), tags: Vec::new() }).collect();
+                        let linkage = metal2vulkan_devtools::metallib::MtlbLinkage { dynamic: true, install_name: Some(name), dependencies: links.iter().map(|l| l.as_str()).collect(), imports: Vec::new() };
+                        dev.new_library_with_data(&metal2vulkan_devtools::metallib::metallib_linked(&functions, &linkage)).map_err(|e| format!("dynamic library: {e:?}"))?
+                    }
+                    None => dev.new_library_with_compile_library(air),
+                };
                 let names = lib.function_names();
                 let h = self.id();
                 out.extend(h.to_le_bytes());
@@ -567,6 +608,26 @@ impl Session {
                 out.extend(&warnings);
                 for n in names { out.extend(n.as_bytes()); out.push(0); }
                 self.objs.insert(h, Obj::Library(lib));
+            }
+            DYNLIB_NEW => {		/* u64 library -> u64 handle: newDynamicLibrary:error: */
+                let lh = r.u64()?;
+                let lib = match self.objs.get(&lh) { Some(Obj::Library(l)) => l, _ => return Err(format!("{lh} is not a library")) };
+                let dl = dev.new_dynamic_library(lib).map_err(|e| format!("new_dynamic_library: {e:?}"))?;
+                let h = self.id();
+                out.extend(h.to_le_bytes());
+                self.objs.insert(h, Obj::DynLib(dl));
+            }
+            DYNLIB_FILE => {		/* path -> u64 handle, install name: newDynamicLibraryWithURL:error: (the answer of a failure is the error's text) */
+                let path = r.cstr()?;
+                let dl = dev.new_dynamic_library_with_url(std::path::Path::new(&path)).map_err(|e| format!("new_dynamic_library_with_url: {e:?}"))?;
+                let h = self.id();
+                out.extend(h.to_le_bytes());
+                out.extend(dl.install_name().as_bytes()); out.push(0);
+                self.objs.insert(h, Obj::DynLib(dl));
+            }
+            DYNLIB_SERIALIZE => {	/* u64 dynamic library, path -> nothing: serializeToURL:error: */
+                let h = r.u64()?; let path = r.cstr()?;
+                match self.objs.get(&h) { Some(Obj::DynLib(d)) => d.serialize_to_url(std::path::Path::new(&path)).map_err(|e| format!("serialize_to_url: {e:?}"))?, _ => return Err(format!("{h} is not a dynamic library")) }
             }
             FUNCTION_NEW => {
                 let lh = r.u64()?;
@@ -611,6 +672,8 @@ impl Session {
                     let m = if r.p + 4 <= r.b.len() { r.u32()? } else { 0 };
                     for _ in 0..m { let h = r.u64()?; lf = lf.with_private_function(self.function(h)?.linked_function()); }
                     if n + m > 0 { fd = fd.with_linked(lf); }
+                    // the dynamic libraries it links (preloadedLibraries, and the libraries of its library's compile options): u32 count, handles
+                    if r.p + 4 <= r.b.len() { fd = self.with_dynlibs(fd, &mut r)?; }
                 }
                 let desc = ComputePipelineDescriptor::new(StageSource::Function(fd));
                 let pso = dev.new_compute_pipeline_state(&desc, &PipelineOptions::default()).map_err(|e| format!("compute pipeline: {e:?}"))?;
