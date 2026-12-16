@@ -277,6 +277,7 @@ impl<'a> Rd<'a> {
         self.p += n + 1;
         Ok(s)
     }
+    fn left(&self) -> usize { self.b.len() - self.p }
     fn rest(&mut self) -> &'a [u8] {
         let s = &self.b[self.p..];
         self.p = self.b.len();
@@ -620,19 +621,29 @@ impl Session {
                 out.extend(pso.static_threadgroup_memory_length().to_le_bytes());
                 self.objs.insert(h, Obj::ComputePso(pso));
             }
-            FUNCTION_HANDLE => {	/* u64 compute pipeline, u64 function -> u32 found, u64 handle (functionHandleWithFunction:) */
+            FUNCTION_HANDLE => {	/* u64 pipeline, u64 function [, u32 MTLRenderStages: the pipeline is a render pipeline] -> u32 found, u64 handle (functionHandleWithFunction:[stage:]) */
                 let ph = r.u64()?; let fh = r.u64()?;
-                let pso = match self.objs.get(&ph) { Some(Obj::ComputePso(p)) => p, _ => return Err(format!("{ph} is not a compute pipeline")) };
-                let got = pso.function_handle(self.function(fh)?).map_err(|e| format!("function handle: {e:?}"))?;
+                let stage = if r.left() >= 4 { Some(r.u32()?) } else { None };
+                let func = self.function(fh)?;
+                let got = match (self.objs.get(&ph), stage) {
+                    (Some(Obj::ComputePso(p)), None) => p.function_handle(func),
+                    (Some(Obj::RenderPso(p)), Some(st)) => p.function_handle(func, me(st, "render stages")?),
+                    _ => return Err(format!("{ph} is not a pipeline of that kind")),
+                }.map_err(|e| format!("function handle: {e:?}"))?;
                 match got {
                     Some(fhd) => { let h = self.id(); out.extend(1u32.to_le_bytes()); out.extend(h.to_le_bytes()); self.objs.insert(h, Obj::Handle(fhd)); }
                     None => { out.extend(0u32.to_le_bytes()); out.extend(0u64.to_le_bytes()); }
                 }
             }
-            VFT_NEW => {		/* u64 compute pipeline, u64 function count -> u64 table, u64 resource id, u64 allocated size */
+            VFT_NEW => {		/* u64 pipeline, u64 function count [, u32 MTLRenderStages] -> u64 table, u64 resource id, u64 allocated size */
                 let ph = r.u64()?; let n = r.u64()?;
-                let pso = match self.objs.get(&ph) { Some(Obj::ComputePso(p)) => p, _ => return Err(format!("{ph} is not a compute pipeline")) };
-                let t = pso.new_visible_function_table(&VisibleFunctionTableDescriptor::new(n)).map_err(|e| format!("visible function table: {e:?}"))?;
+                let stage = if r.left() >= 4 { Some(r.u32()?) } else { None };
+                let d = VisibleFunctionTableDescriptor::new(n);
+                let t = match (self.objs.get(&ph), stage) {
+                    (Some(Obj::ComputePso(p)), None) => p.new_visible_function_table(&d),
+                    (Some(Obj::RenderPso(p)), Some(st)) => p.new_visible_function_table(&d, me(st, "render stages")?),
+                    _ => return Err(format!("{ph} is not a pipeline of that kind")),
+                }.map_err(|e| format!("visible function table: {e:?}"))?;
                 let h = self.id();
                 out.extend(h.to_le_bytes());
                 out.extend(t.gpu_resource_id().0.to_le_bytes());
@@ -866,9 +877,13 @@ impl Session {
                     }
                 }
                 C_SET_VFT => {
-                    let _stage = a.u32()?; let index = a.u32()?; let h = a.u64()?;
+                    let stage = a.u32()?; let index = a.u32()?; let h = a.u64()?;
                     let t = if h == 0 { None } else { match self.objs.get(&h) { Some(Obj::FnTable(t)) => Some(t), _ => return Err(format!("{h} is not a function table")) } };
-                    compute.as_mut().ok_or("no compute encoder")?.set_visible_function_table(t, index).map_err(e)?;
+                    match stage {
+                        0 => { compute.as_mut().ok_or("no compute encoder")?.set_visible_function_table(t, index).map_err(e)?; }
+                        1 => { render.as_mut().ok_or("no render encoder")?.set_vertex_visible_function_table(t, index).map_err(e)?; }
+                        _ => { render.as_mut().ok_or("no render encoder")?.set_fragment_visible_function_table(t, index).map_err(e)?; }
+                    }
                 }
                 C_SET_TG_MEMORY => {
                     let index = a.u32()?; let len = a.u32()?;
